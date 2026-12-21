@@ -8,9 +8,11 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::compression::{build_huffman_tree, CompressionError, NodeKind, MAX_FILE_SIZE};
+use crate::compression::{
+    build_huffman_tree, CompressionError, HuffmanNode, NodeKind, MAX_FILE_SIZE,
+};
 
-/// Validated metadata extracted from a `.rz` archive header.
+/// Fields stored in a `.rz` header. Validate them before trusting sizes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveMetadata {
     pub original_size: u64,
@@ -42,7 +44,11 @@ pub enum DecompressionError {
     /// Decoded byte count does not match declared `original_size`.
     OutputSizeMismatch { actual: u64, expected: u64 },
     /// Decoded byte frequency distribution does not match header frequencies.
-    DecodedFrequencyMismatch { byte: u8, actual: u64, expected: u64 },
+    DecodedFrequencyMismatch {
+        byte: u8,
+        actual: u64,
+        expected: u64,
+    },
     /// Error from shared Huffman tree construction.
     TreeError(CompressionError),
 }
@@ -98,7 +104,14 @@ impl fmt::Display for DecompressionError {
     }
 }
 
-impl Error for DecompressionError {}
+impl Error for DecompressionError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::TreeError(err) => Some(err),
+            _ => None,
+        }
+    }
+}
 
 impl From<CompressionError> for DecompressionError {
     fn from(err: CompressionError) -> Self {
@@ -106,212 +119,338 @@ impl From<CompressionError> for DecompressionError {
     }
 }
 
-/// Computes the exact number of payload bytes required to hold `valid_bits`.
+/// Computes ceil(valid_bits / 8) without overflowing for u64::MAX.
 pub fn required_payload_bytes(valid_bits: u64) -> Result<usize, DecompressionError> {
-    if valid_bits == 0 {
-        return Ok(0);
-    }
-    let byte_count = valid_bits
-        .checked_sub(1)
-        .map(|v| (v / 8) + 1)
-        .ok_or(DecompressionError::ArithmeticOverflow("calculating payload bytes"))?;
-    usize::try_from(byte_count)
+    usize::try_from(valid_bits.div_ceil(8))
         .map_err(|_| DecompressionError::ArithmeticOverflow("converting payload byte count"))
 }
 
-/// Validates archive metadata and payload length/padding rules before decoding.
+// Each occurrence of a byte contributes its leaf depth in bits. The encoder
+// uses one zero bit per byte when the root itself is the only leaf.
+// After the size check, even MAX_FILE_SIZE * 255 (maximum depth) fits in u64.
+fn encoded_bits(node: &HuffmanNode, depth: u64) -> u64 {
+    match &node.kind {
+        NodeKind::Leaf(_) => node.frequency * depth.max(1),
+        NodeKind::Internal { left, right } => {
+            encoded_bits(left, depth + 1) + encoded_bits(right, depth + 1)
+        }
+    }
+}
+
+impl ArchiveMetadata {
+    /// Check the header before reading the payload. Reuse the same tree for decoding.
+    pub(crate) fn validated_tree(&self) -> Result<Option<HuffmanNode>, DecompressionError> {
+        if self.original_size > MAX_FILE_SIZE {
+            return Err(DecompressionError::OutputTooLarge {
+                size: self.original_size,
+                max: MAX_FILE_SIZE,
+            });
+        }
+
+        let sum = self.frequencies.iter().try_fold(0u64, |sum, &count| {
+            sum.checked_add(count)
+                .ok_or(DecompressionError::ArithmeticOverflow(
+                    "summing frequencies",
+                ))
+        })?;
+        if sum != self.original_size {
+            return Err(DecompressionError::FrequencySumMismatch {
+                sum,
+                expected: self.original_size,
+            });
+        }
+
+        let root = build_huffman_tree(&self.frequencies)?;
+        let expected = root.as_ref().map_or(0, |node| encoded_bits(node, 0));
+        if self.valid_bits != expected {
+            return Err(DecompressionError::InvalidBitCount(format!(
+                "the Huffman tree requires {expected} bits, found {}.",
+                self.valid_bits
+            )));
+        }
+        Ok(root)
+    }
+
+    fn check_length(&self, actual: usize) -> Result<(), DecompressionError> {
+        let expected = required_payload_bytes(self.valid_bits)?;
+        if actual != expected {
+            return Err(DecompressionError::PayloadSizeMismatch { actual, expected });
+        }
+        Ok(())
+    }
+}
+
+fn check_padding(byte: u8, valid_bits: u64) -> Result<(), DecompressionError> {
+    let remainder = valid_bits % 8;
+    if remainder != 0 && byte & ((1 << (8 - remainder)) - 1) != 0 {
+        return Err(DecompressionError::NonZeroPaddingBits);
+    }
+    Ok(())
+}
+
+/// Check the archive structure without decoding all of its symbols.
 pub fn validate_metadata_and_payload(
     metadata: &ArchiveMetadata,
     payload: &[u8],
 ) -> Result<(), DecompressionError> {
-    if metadata.original_size > MAX_FILE_SIZE {
-        return Err(DecompressionError::OutputTooLarge {
-            size: metadata.original_size,
-            max: MAX_FILE_SIZE,
-        });
+    metadata.validated_tree()?;
+    metadata.check_length(payload.len())?;
+    if let Some(&last) = payload.last() {
+        check_padding(last, metadata.valid_bits)?;
     }
-
-    let mut freq_sum: u64 = 0;
-    let mut unique_symbols: usize = 0;
-    for &count in &metadata.frequencies {
-        if count > 0 {
-            unique_symbols += 1;
-            freq_sum = freq_sum
-                .checked_add(count)
-                .ok_or(DecompressionError::ArithmeticOverflow("summing frequencies"))?;
-        }
-    }
-
-    if freq_sum != metadata.original_size {
-        return Err(DecompressionError::FrequencySumMismatch {
-            sum: freq_sum,
-            expected: metadata.original_size,
-        });
-    }
-
-    if metadata.original_size == 0 {
-        if metadata.valid_bits != 0 {
-            return Err(DecompressionError::InvalidBitCount(
-                "empty archive must have 0 valid bits.".to_string(),
-            ));
-        }
-        if !payload.is_empty() {
-            return Err(DecompressionError::PayloadSizeMismatch {
-                actual: payload.len(),
-                expected: 0,
-            });
-        }
-        return Ok(());
-    }
-
-    if unique_symbols == 1 {
-        if metadata.valid_bits != metadata.original_size {
-            return Err(DecompressionError::InvalidBitCount(
-                "single-symbol archive must have valid_bits equal to original_size.".to_string(),
-            ));
-        }
-    } else {
-        if metadata.valid_bits < metadata.original_size {
-            return Err(DecompressionError::InvalidBitCount(
-                "valid_bits cannot be smaller than original_size.".to_string(),
-            ));
-        }
-        // A Huffman tree over 256 symbols has maximum code depth 255.
-        let max_possible_bits = metadata
-            .original_size
-            .checked_mul(255)
-            .ok_or(DecompressionError::ArithmeticOverflow("checking max bit count"))?;
-        if metadata.valid_bits > max_possible_bits {
-            return Err(DecompressionError::InvalidBitCount(
-                "valid_bits exceeds maximum possible Huffman encoding length.".to_string(),
-            ));
-        }
-    }
-
-    let expected_payload_len = required_payload_bytes(metadata.valid_bits)?;
-    if payload.len() != expected_payload_len {
-        return Err(DecompressionError::PayloadSizeMismatch {
-            actual: payload.len(),
-            expected: expected_payload_len,
-        });
-    }
-
-    // Verify that all unused trailing padding bits in the final byte are zero.
-    let remainder = metadata.valid_bits % 8;
-    if remainder != 0 {
-        if let Some(&last_byte) = payload.last() {
-            let padding_bits = 8 - remainder;
-            let mask = (1u8 << padding_bits) - 1;
-            if (last_byte & mask) != 0 {
-                return Err(DecompressionError::NonZeroPaddingBits);
-            }
-        }
-    }
-
     Ok(())
 }
 
-/// Decompresses a validated `.rz` payload back into the original raw bytes.
+/// A code can span two reads. Keep the unfinished branch between chunks,
+/// while allowing the caller to flush the decoded bytes after each read.
+pub(crate) struct Decoder<'a> {
+    metadata: &'a ArchiveMetadata,
+    root: Option<&'a HuffmanNode>,
+    branch: Option<&'a HuffmanNode>,
+    bytes_read: usize,
+    decoded_size: u64,
+    counts: [u64; 256],
+}
+
+impl<'a> Decoder<'a> {
+    pub(crate) fn new(metadata: &'a ArchiveMetadata, root: Option<&'a HuffmanNode>) -> Self {
+        Self {
+            metadata,
+            root,
+            branch: None,
+            bytes_read: 0,
+            decoded_size: 0,
+            counts: [0; 256],
+        }
+    }
+
+    /// Append the symbols decoded from this chunk to the caller's buffer.
+    pub(crate) fn decode_chunk(
+        &mut self,
+        payload: &[u8],
+        output: &mut Vec<u8>,
+    ) -> Result<(), DecompressionError> {
+        let expected = required_payload_bytes(self.metadata.valid_bits)?;
+        let end = self.bytes_read + payload.len();
+        if end > expected {
+            return Err(DecompressionError::PayloadSizeMismatch {
+                actual: end,
+                expected,
+            });
+        }
+        if end == expected {
+            if let Some(&last) = payload.last() {
+                check_padding(last, self.metadata.valid_bits)?;
+            }
+        }
+
+        let Some(root) = self.root else {
+            return Ok(()); // Empty archive, so the length check only allows an empty chunk.
+        };
+        let bits_left = self
+            .metadata
+            .valid_bits
+            .saturating_sub(self.bytes_read as u64 * 8);
+        self.bytes_read = end;
+
+        if let NodeKind::Leaf(symbol) = root.kind {
+            if payload.iter().any(|&byte| byte != 0) {
+                return Err(DecompressionError::MalformedSingleSymbolPayload);
+            }
+            let count = bits_left.min(payload.len() as u64 * 8);
+            output.resize(output.len() + count as usize, symbol);
+            self.decoded_size += count;
+            self.counts[usize::from(symbol)] += count;
+            return Ok(());
+        }
+
+        // Read MSB first. A zero takes the left edge, a one takes the right.
+        let mut remaining = bits_left;
+        for &byte in payload {
+            let used = remaining.min(8);
+            remaining -= used;
+            for shift in (8 - used..8).rev() {
+                if self.decoded_size == self.metadata.original_size {
+                    return Err(DecompressionError::TrailingEncodedBits);
+                }
+                let node = self.branch.unwrap_or(root);
+                let NodeKind::Internal { left, right } = &node.kind else {
+                    return Err(DecompressionError::IncompleteHuffmanCode);
+                };
+                let next = if byte & (1 << shift) == 0 {
+                    left
+                } else {
+                    right
+                };
+                match next.kind {
+                    NodeKind::Internal { .. } => self.branch = Some(next),
+                    NodeKind::Leaf(symbol) => {
+                        output.push(symbol);
+                        self.counts[usize::from(symbol)] += 1;
+                        self.decoded_size += 1;
+                        self.branch = None;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Only publish the output once the entire stream passes these checks.
+    pub(crate) fn finish(self) -> Result<(), DecompressionError> {
+        self.metadata.check_length(self.bytes_read)?;
+        if self.branch.is_some() {
+            return Err(DecompressionError::IncompleteHuffmanCode);
+        }
+        if self.decoded_size != self.metadata.original_size {
+            return Err(DecompressionError::OutputSizeMismatch {
+                actual: self.decoded_size,
+                expected: self.metadata.original_size,
+            });
+        }
+        for (byte, (&actual, &expected)) in self
+            .counts
+            .iter()
+            .zip(&self.metadata.frequencies)
+            .enumerate()
+        {
+            if actual != expected {
+                return Err(DecompressionError::DecodedFrequencyMismatch {
+                    byte: byte as u8,
+                    actual,
+                    expected,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Decode an in-memory payload using the same rules as file decompression.
 pub fn decompress(
     metadata: &ArchiveMetadata,
     payload: &[u8],
 ) -> Result<Vec<u8>, DecompressionError> {
-    validate_metadata_and_payload(metadata, payload)?;
-
-    if metadata.original_size == 0 {
-        return Ok(Vec::new());
-    }
-
-    let root = build_huffman_tree(&metadata.frequencies)?.ok_or_else(|| {
-        DecompressionError::InvalidBitCount("non-empty archive produced empty tree.".to_string())
-    })?;
-
-    let expected_len = usize::try_from(metadata.original_size)
-        .map_err(|_| DecompressionError::ArithmeticOverflow("converting output size"))?;
-    let mut output = Vec::with_capacity(expected_len);
-
-    match &root.kind {
-        NodeKind::Leaf(symbol) => {
-            // Single-symbol convention: every valid encoded bit must be zero.
-            if payload.iter().any(|&b| b != 0) {
-                return Err(DecompressionError::MalformedSingleSymbolPayload);
-            }
-            output.resize(expected_len, *symbol);
-            return Ok(output);
-        }
-        NodeKind::Internal { .. } => {
-            let mut decoded_frequencies = [0u64; 256];
-            let mut current = &root;
-            let mut bits_read: u64 = 0;
-
-            for &byte in payload {
-                for bit_pos in (0..8).rev() {
-                    if bits_read == metadata.valid_bits {
-                        break;
-                    }
-                    let bit = ((byte >> bit_pos) & 1) == 1;
-                    bits_read += 1;
-
-                    current = match &current.kind {
-                        NodeKind::Internal { left, right } => {
-                            if bit {
-                                right.as_ref()
-                            } else {
-                                left.as_ref()
-                            }
-                        }
-                        NodeKind::Leaf(_) => {
-                            return Err(DecompressionError::IncompleteHuffmanCode);
-                        }
-                    };
-
-                    if let NodeKind::Leaf(symbol) = &current.kind {
-                        if output.len() == expected_len {
-                            return Err(DecompressionError::TrailingEncodedBits);
-                        }
-                        output.push(*symbol);
-                        let idx = usize::from(*symbol);
-                        decoded_frequencies[idx] = decoded_frequencies[idx]
-                            .checked_add(1)
-                            .ok_or(DecompressionError::ArithmeticOverflow(
-                                "counting decoded symbols",
-                            ))?;
-                        current = &root;
-                    }
-                }
-            }
-
-            if !std::ptr::eq(current, &root) {
-                return Err(DecompressionError::IncompleteHuffmanCode);
-            }
-
-            let actual_size = u64::try_from(output.len())
-                .map_err(|_| DecompressionError::ArithmeticOverflow("converting decoded size"))?;
-            if actual_size != metadata.original_size {
-                return Err(DecompressionError::OutputSizeMismatch {
-                    actual: actual_size,
-                    expected: metadata.original_size,
-                });
-            }
-
-            for (idx, (&actual, &expected)) in decoded_frequencies
-                .iter()
-                .zip(metadata.frequencies.iter())
-                .enumerate()
-            {
-                if actual != expected {
-                    let byte = u8::try_from(idx).map_err(|_| {
-                        DecompressionError::ArithmeticOverflow("converting symbol index")
-                    })?;
-                    return Err(DecompressionError::DecodedFrequencyMismatch {
-                        byte,
-                        actual,
-                        expected,
-                    });
-                }
-            }
-        }
-    }
-
+    let tree = metadata.validated_tree()?;
+    metadata.check_length(payload.len())?;
+    let mut decoder = Decoder::new(metadata, tree.as_ref());
+    let mut output = Vec::with_capacity(metadata.original_size as usize);
+    decoder.decode_chunk(payload, &mut output)?;
+    decoder.finish()?;
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Independent of the encoder: a = 0, c = 10, b = 11.
+    // "aaabbc" uses 00011111 0, then seven padding bits.
+    fn example() -> ArchiveMetadata {
+        let mut frequencies = [0; 256];
+        frequencies[b'a' as usize] = 3;
+        frequencies[b'b' as usize] = 2;
+        frequencies[b'c' as usize] = 1;
+        ArchiveMetadata {
+            original_size: 6,
+            frequencies,
+            valid_bits: 9,
+        }
+    }
+
+    #[test]
+    fn decodes_a_code_split_across_two_reads() {
+        let metadata = example();
+        let tree = metadata.validated_tree().unwrap();
+        let mut decoder = Decoder::new(&metadata, tree.as_ref());
+        let mut buffer = Vec::new();
+        decoder.decode_chunk(&[0x1f], &mut buffer).unwrap();
+        assert_eq!(buffer, b"aaabb");
+        buffer.clear();
+        decoder.decode_chunk(&[0], &mut buffer).unwrap();
+        assert_eq!(buffer, b"c");
+        decoder.finish().unwrap();
+    }
+
+    #[test]
+    fn rejects_impossible_bit_count_even_with_the_right_byte_length() {
+        let mut metadata = example();
+        metadata.valid_bits = 10;
+        assert!(matches!(
+            validate_metadata_and_payload(&metadata, &[0x1f, 0]),
+            Err(DecompressionError::InvalidBitCount(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_overflowing_frequencies_and_oversized_output_before_decoding() {
+        let mut metadata = example();
+        metadata.frequencies[0] = u64::MAX;
+        assert!(matches!(
+            decompress(&metadata, &[]),
+            Err(DecompressionError::ArithmeticOverflow(_))
+        ));
+        metadata.original_size = MAX_FILE_SIZE + 1;
+        assert!(matches!(
+            decompress(&metadata, &[]),
+            Err(DecompressionError::OutputTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn detects_incomplete_codes_and_extra_bits() {
+        assert_eq!(
+            decompress(&example(), &[0xff, 0x80]),
+            Err(DecompressionError::IncompleteHuffmanCode)
+        );
+        assert_eq!(
+            decompress(&example(), &[0, 0]),
+            Err(DecompressionError::TrailingEncodedBits)
+        );
+    }
+
+    #[test]
+    fn checks_decoded_size_and_frequencies_independently() {
+        assert_eq!(
+            decompress(&example(), &[0xff, 0]),
+            Err(DecompressionError::OutputSizeMismatch {
+                actual: 5,
+                expected: 6
+            })
+        );
+        assert_eq!(
+            decompress(&example(), &[0x1f, 0x80]),
+            Err(DecompressionError::DecodedFrequencyMismatch {
+                byte: b'b',
+                actual: 3,
+                expected: 2
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_short_or_extra_chunks_even_after_a_valid_header() {
+        let metadata = example();
+        let tree = metadata.validated_tree().unwrap();
+        let mut decoder = Decoder::new(&metadata, tree.as_ref());
+        let mut buffer = Vec::new();
+        decoder.decode_chunk(&[0x1f], &mut buffer).unwrap();
+        assert_eq!(
+            decoder.finish(),
+            Err(DecompressionError::PayloadSizeMismatch {
+                actual: 1,
+                expected: 2
+            })
+        );
+
+        let mut decoder = Decoder::new(&metadata, tree.as_ref());
+        decoder.decode_chunk(&[0x1f, 0], &mut buffer).unwrap();
+        assert_eq!(
+            decoder.decode_chunk(&[0], &mut buffer),
+            Err(DecompressionError::PayloadSizeMismatch {
+                actual: 3,
+                expected: 2
+            })
+        );
+    }
 }

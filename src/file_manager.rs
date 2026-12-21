@@ -11,12 +11,15 @@
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::compression::{compress, CompressedData, CompressionError, MAX_FILE_SIZE};
-use crate::decompression::{decompress, validate_metadata_and_payload, ArchiveMetadata, DecompressionError};
+use crate::decompression::{
+    required_payload_bytes, validate_metadata_and_payload, ArchiveMetadata, Decoder,
+    DecompressionError,
+};
 use crate::statistics::{CompressionStats, OperationKind};
 
 /// 4-byte ASCII magic signature identifying a RustZip archive.
@@ -49,7 +52,7 @@ pub enum FileManagerError {
     TruncatedHeader { actual: usize, expected: usize },
     /// Archive payload is shorter or longer than declared by `valid_bits`.
     InvalidArchiveLength { actual: usize, expected: usize },
-    /// Input file exceeds [`MAX_FILE_SIZE`].
+    /// Input exceeds the size limit for an original or a complete archive.
     InputTooLarge { size: u64, max: u64 },
     /// Compression engine error.
     Compression(CompressionError),
@@ -133,7 +136,15 @@ impl From<CompressionError> for FileManagerError {
 
 impl From<DecompressionError> for FileManagerError {
     fn from(err: DecompressionError) -> Self {
-        Self::Decompression(err)
+        match err {
+            DecompressionError::PayloadSizeMismatch { actual, expected } => {
+                Self::InvalidArchiveLength {
+                    actual: HEADER_SIZE.saturating_add(actual),
+                    expected: HEADER_SIZE.saturating_add(expected),
+                }
+            }
+            _ => Self::Decompression(err),
+        }
     }
 }
 
@@ -178,82 +189,61 @@ pub fn suggest_decompressed_path(input_path: &Path) -> PathBuf {
     }
 }
 
-/// Explicitly serializes a [`CompressedData`] value into the exact `.rz` v1 byte format.
-pub fn serialize_archive(data: &CompressedData) -> Vec<u8> {
-    let total_size = HEADER_SIZE.saturating_add(data.payload.len());
-    let mut buffer = Vec::with_capacity(total_size);
-
-    // Bytes 0..4: magic identifier
-    buffer.extend_from_slice(MAGIC);
-    // Byte 4: version
-    buffer.push(FORMAT_VERSION);
-    // Bytes 5..13: original uncompressed file size (u64 LE)
-    buffer.extend_from_slice(&data.original_size.to_le_bytes());
-    // Bytes 13..2061: 256-entry frequency table (each u64 LE)
-    for &freq in &data.frequencies {
-        buffer.extend_from_slice(&freq.to_le_bytes());
+/// The disk and in-memory writers share this exact v1 header layout.
+fn archive_header(data: &CompressedData) -> [u8; HEADER_SIZE] {
+    let mut header = [0; HEADER_SIZE];
+    header[..VERSION_OFFSET].copy_from_slice(MAGIC);
+    header[VERSION_OFFSET] = FORMAT_VERSION;
+    header[ORIGINAL_SIZE_OFFSET..FREQ_TABLE_OFFSET]
+        .copy_from_slice(&data.original_size.to_le_bytes());
+    for (i, count) in data.frequencies.iter().enumerate() {
+        let offset = FREQ_TABLE_OFFSET + i * 8;
+        header[offset..offset + 8].copy_from_slice(&count.to_le_bytes());
     }
-    // Bytes 2061..2069: number of valid encoded bits (u64 LE)
-    buffer.extend_from_slice(&data.valid_bits.to_le_bytes());
-    // Bytes 2069..: packed Huffman payload
-    buffer.extend_from_slice(&data.payload);
-
-    buffer
+    header[VALID_BITS_OFFSET..].copy_from_slice(&data.valid_bits.to_le_bytes());
+    header
 }
 
-/// Parses and validates a `.rz` Version 1 archive byte slice.
-pub fn parse_archive(bytes: &[u8]) -> Result<(ArchiveMetadata, Vec<u8>), FileManagerError> {
+/// Serialize a compressed buffer for callers that need an in-memory archive.
+pub fn serialize_archive(data: &CompressedData) -> Vec<u8> {
+    let mut archive = Vec::with_capacity(HEADER_SIZE + data.payload.len());
+    archive.extend_from_slice(&archive_header(data));
+    archive.extend_from_slice(&data.payload);
+    archive
+}
+
+fn parse_header(bytes: &[u8]) -> Result<ArchiveMetadata, FileManagerError> {
     if bytes.len() < HEADER_SIZE {
         return Err(FileManagerError::TruncatedHeader {
             actual: bytes.len(),
             expected: HEADER_SIZE,
         });
     }
-
-    if &bytes[0..4] != MAGIC {
+    if &bytes[..VERSION_OFFSET] != MAGIC {
         return Err(FileManagerError::InvalidMagic);
     }
-
     let version = bytes[VERSION_OFFSET];
     if version != FORMAT_VERSION {
         return Err(FileManagerError::UnsupportedVersion(version));
     }
 
-    let mut original_size_bytes = [0u8; 8];
-    original_size_bytes.copy_from_slice(&bytes[ORIGINAL_SIZE_OFFSET..FREQ_TABLE_OFFSET]);
-    let original_size = u64::from_le_bytes(original_size_bytes);
-
-    let mut frequencies = [0u64; 256];
-    for (i, slot) in frequencies.iter_mut().enumerate() {
-        let start = FREQ_TABLE_OFFSET + i * 8;
-        let end = start + 8;
-        let mut entry = [0u8; 8];
-        entry.copy_from_slice(&bytes[start..end]);
-        *slot = u64::from_le_bytes(entry);
-    }
-
-    let mut valid_bits_bytes = [0u8; 8];
-    valid_bits_bytes.copy_from_slice(&bytes[VALID_BITS_OFFSET..HEADER_SIZE]);
-    let valid_bits = u64::from_le_bytes(valid_bits_bytes);
-
-    let metadata = ArchiveMetadata {
-        original_size,
-        frequencies,
-        valid_bits,
+    let read_u64 = |offset| {
+        let mut field = [0; 8];
+        field.copy_from_slice(&bytes[offset..offset + 8]);
+        u64::from_le_bytes(field)
     };
+    Ok(ArchiveMetadata {
+        original_size: read_u64(ORIGINAL_SIZE_OFFSET),
+        frequencies: std::array::from_fn(|i| read_u64(FREQ_TABLE_OFFSET + 8 * i)),
+        valid_bits: read_u64(VALID_BITS_OFFSET),
+    })
+}
+
+/// Parse a complete in-memory archive and validate its structure.
+pub fn parse_archive(bytes: &[u8]) -> Result<(ArchiveMetadata, Vec<u8>), FileManagerError> {
+    let metadata = parse_header(bytes)?;
     let payload = &bytes[HEADER_SIZE..];
-
-    if let Err(err) = validate_metadata_and_payload(&metadata, payload) {
-        if let DecompressionError::PayloadSizeMismatch { expected, .. } = err {
-            let expected_total = HEADER_SIZE.saturating_add(expected);
-            return Err(FileManagerError::InvalidArchiveLength {
-                actual: bytes.len(),
-                expected: expected_total,
-            });
-        }
-        return Err(FileManagerError::Decompression(err));
-    }
-
+    validate_metadata_and_payload(&metadata, payload)?;
     Ok((metadata, payload.to_vec()))
 }
 
@@ -262,7 +252,8 @@ fn validate_paths(input_path: &Path, output_path: &Path) -> Result<(), FileManag
         return Err(FileManagerError::SameInputAndOutput);
     }
 
-    if let (Ok(canon_in), Ok(canon_out)) = (fs::canonicalize(input_path), fs::canonicalize(output_path))
+    if let (Ok(canon_in), Ok(canon_out)) =
+        (fs::canonicalize(input_path), fs::canonicalize(output_path))
     {
         if canon_in == canon_out {
             return Err(FileManagerError::SameInputAndOutput);
@@ -278,179 +269,323 @@ fn validate_paths(input_path: &Path, output_path: &Path) -> Result<(), FileManag
     Ok(())
 }
 
-fn read_file_bounded(path: &Path, max_allowed: u64) -> Result<Vec<u8>, FileManagerError> {
-    let meta = fs::metadata(path).map_err(|source| FileManagerError::Io {
-        action: "read metadata for",
+fn io_error<'a>(
+    action: &'static str,
+    path: &'a Path,
+) -> impl FnOnce(io::Error) -> FileManagerError + 'a {
+    move |source| FileManagerError::Io {
+        action,
         path: path.to_path_buf(),
         source,
-    })?;
+    }
+}
 
-    if meta.len() > max_allowed {
+fn open_reader(path: &Path) -> Result<BufReader<File>, FileManagerError> {
+    File::open(path)
+        .map(BufReader::new)
+        .map_err(io_error("open", path))
+}
+
+fn open_bounded(path: &Path, max: u64) -> Result<(BufReader<File>, u64), FileManagerError> {
+    let reader = open_reader(path)?;
+    let size = reader
+        .get_ref()
+        .metadata()
+        .map_err(io_error("read metadata for", path))?
+        .len();
+    if size > max {
+        return Err(FileManagerError::InputTooLarge { size, max });
+    }
+    Ok((reader, size))
+}
+
+/// The compression engine takes a byte slice. Limit the actual read as well
+/// as the initial size check, in case another process appends to the file.
+fn read_original(path: &Path) -> Result<Vec<u8>, FileManagerError> {
+    let (reader, size) = open_bounded(path, MAX_FILE_SIZE)?;
+    let mut bytes = Vec::with_capacity(size as usize);
+    reader
+        .take(MAX_FILE_SIZE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error("read", path))?;
+    if bytes.len() as u64 > MAX_FILE_SIZE {
         return Err(FileManagerError::InputTooLarge {
-            size: meta.len(),
-            max: max_allowed,
+            size: bytes.len() as u64,
+            max: MAX_FILE_SIZE,
         });
     }
+    Ok(bytes)
+}
 
-    let file = File::open(path).map_err(|source| FileManagerError::Io {
-        action: "open",
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut reader = BufReader::new(file);
-    let mut buffer = Vec::new();
-    let capacity = usize::try_from(meta.len()).unwrap_or(0);
-    let _ = buffer.try_reserve(capacity);
-
-    reader
-        .read_to_end(&mut buffer)
-        .map_err(|source| FileManagerError::Io {
-            action: "read",
-            path: path.to_path_buf(),
-            source,
-        })?;
-    Ok(buffer)
+/// Compare the restored bytes with the original when both files are available.
+/// Version 1 stores frequencies but no checksum, so a reordering of symbols
+/// can only be detected by checking the actual contents against the original.
+pub fn verify_restored_file(original: &Path, restored: &Path) -> Result<bool, FileManagerError> {
+    let mut source = open_reader(original)?;
+    let mut result = open_reader(restored)?;
+    loop {
+        let a = source.fill_buf().map_err(io_error("read", original))?;
+        let b = result.fill_buf().map_err(io_error("read", restored))?;
+        // Short reads may differ between files even when the contents are equal.
+        let common = a.len().min(b.len());
+        if common == 0 {
+            return Ok(a.is_empty() && b.is_empty());
+        }
+        if a[..common] != b[..common] {
+            return Ok(false);
+        }
+        source.consume(common);
+        result.consume(common);
+    }
 }
 
 fn build_temp_path(output_path: &Path) -> PathBuf {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .unwrap_or_default()
+        .as_nanos();
     let pid = std::process::id();
-    let base_name = output_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("output");
-    let temp_name = format!(".{base_name}.{pid}.{stamp}.rustzip_tmp");
-    match output_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(temp_name),
-        _ => PathBuf::from(temp_name),
-    }
+    output_path.with_file_name(format!(".{pid}.{stamp}.rustzip_tmp"))
 }
 
-/// Writes `data` safely via a temporary sibling file and finalizes to `output_path`
-/// without silently overwriting an existing file.
-fn write_file_safely(output_path: &Path, data: &[u8]) -> Result<(), FileManagerError> {
-    if output_path.exists() {
-        return Err(FileManagerError::OutputAlreadyExists(
-            output_path.to_path_buf(),
-        ));
+/// Some filesystems (e.g. FAT) cannot create hard links. On those volumes
+/// copy the validated file into an exclusively created destination.
+fn copy_to_new_file(temp_path: &Path, output_path: &Path) -> io::Result<()> {
+    let mut source = File::open(temp_path)?;
+    let mut output = File::create_new(output_path)?;
+    let result = io::copy(&mut source, &mut output).and_then(|_| output.flush());
+    if result.is_err() {
+        drop(output);
+        let _ = fs::remove_file(output_path);
     }
+    result
+}
 
+/// Write to a new sibling, then publish only if the destination is still free.
+/// A hard link lets the complete output appear in a single filesystem operation.
+fn write_file_safely(
+    output_path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<(), FileManagerError>,
+) -> Result<(), FileManagerError> {
     let temp_path = build_temp_path(output_path);
-    let temp_file = OpenOptions::new()
+    let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temp_path)
-        .map_err(|source| FileManagerError::Io {
-            action: "create temporary file for",
-            path: output_path.to_path_buf(),
-            source,
-        })?;
+        .map_err(io_error("create temporary file for", output_path))?;
 
-    let write_result = (|| -> Result<(), FileManagerError> {
-        let mut writer = BufWriter::new(temp_file);
-        writer
-            .write_all(data)
-            .map_err(|source| FileManagerError::Io {
-                action: "write temporary file for",
-                path: output_path.to_path_buf(),
-                source,
-            })?;
-        writer.flush().map_err(|source| FileManagerError::Io {
-            action: "flush temporary file for",
-            path: output_path.to_path_buf(),
-            source,
-        })?;
-        Ok(())
-    })();
+    let mut writer = BufWriter::new(file);
+    let written =
+        write(&mut writer).and_then(|()| writer.flush().map_err(io_error("flush", output_path)));
+    drop(writer);
 
-    if let Err(err) = write_result {
-        let _ = fs::remove_file(&temp_path);
-        return Err(err);
-    }
-
-    if output_path.exists() {
-        let _ = fs::remove_file(&temp_path);
-        return Err(FileManagerError::OutputAlreadyExists(
-            output_path.to_path_buf(),
-        ));
-    }
-
-    if let Err(source) = fs::rename(&temp_path, output_path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(FileManagerError::Io {
-            action: "finalize output file",
-            path: output_path.to_path_buf(),
-            source,
-        });
-    }
-
-    Ok(())
+    let result = written.and_then(|()| {
+        let publish = match fs::hard_link(&temp_path, output_path) {
+            Err(err) if err.kind() != io::ErrorKind::AlreadyExists => {
+                copy_to_new_file(&temp_path, output_path)
+            }
+            result => result,
+        };
+        publish.map_err(|source| {
+            if source.kind() == io::ErrorKind::AlreadyExists {
+                FileManagerError::OutputAlreadyExists(output_path.to_path_buf())
+            } else {
+                io_error("finalize output file", output_path)(source)
+            }
+        })
+    });
+    let _ = fs::remove_file(&temp_path);
+    result
 }
 
-/// Compresses `input_path` into a new `.rz` archive at `output_path`.
-///
-/// Timing includes reading the input file, Huffman compression, serialization,
-/// and writing the archive to disk.
+/// Compress a file without making a second copy of the entire payload.
 pub fn compress_file(
     input_path: &Path,
     output_path: &Path,
 ) -> Result<OperationSummary, FileManagerError> {
     validate_paths(input_path, output_path)?;
-
     let start = Instant::now();
-    let original_bytes = read_file_bounded(input_path, MAX_FILE_SIZE)?;
-    let compressed = compress(&original_bytes)?;
-    let archive_bytes = serialize_archive(&compressed);
-    write_file_safely(output_path, &archive_bytes)?;
-    let duration = start.elapsed();
-
-    let original_size = compressed.original_size;
-    let compressed_size = u64::try_from(archive_bytes.len())
-        .map_err(|_| CompressionError::ArithmeticOverflow("converting archive length"))?;
+    let compressed = compress(&read_original(input_path)?)?;
+    write_file_safely(output_path, |writer| {
+        writer
+            .write_all(&archive_header(&compressed))
+            .and_then(|()| writer.write_all(&compressed.payload))
+            .map_err(io_error("write archive", output_path))
+    })?;
 
     Ok(OperationSummary {
         output_path: output_path.to_path_buf(),
         stats: CompressionStats::new(
             OperationKind::Compress,
-            original_size,
-            compressed_size,
-            duration,
+            compressed.original_size,
+            (HEADER_SIZE + compressed.payload.len()) as u64,
+            start.elapsed(),
         ),
     })
 }
 
-/// Reads, validates, and decompresses a `.rz` archive at `input_path` into `output_path`.
-///
-/// Timing includes reading the archive, header validation, Huffman decoding,
-/// and writing the restored file to disk.
+/// Validate the header first, then decode bounded chunks into a temporary file.
+/// Neither the complete payload nor the restored file needs to fit in memory.
 pub fn decompress_file(
     input_path: &Path,
     output_path: &Path,
 ) -> Result<OperationSummary, FileManagerError> {
     validate_paths(input_path, output_path)?;
-
     let start = Instant::now();
-    // Upper bound on a valid archive: header + worst-case 255 bits/byte (~32x MAX_FILE_SIZE).
-    let max_archive_size = (HEADER_SIZE as u64).saturating_add(MAX_FILE_SIZE.saturating_mul(32));
-    let archive_bytes = read_file_bounded(input_path, max_archive_size)?;
-    let (metadata, payload) = parse_archive(&archive_bytes)?;
-    let restored_bytes = decompress(&metadata, &payload)?;
-    write_file_safely(output_path, &restored_bytes)?;
-    let duration = start.elapsed();
+    // Huffman minimizes the total bit count. Fixed 8-bit codes are always
+    // possible for 256 symbols, so a valid payload never exceeds the input.
+    let (mut reader, archive_size) = open_bounded(input_path, HEADER_SIZE as u64 + MAX_FILE_SIZE)?;
+    let mut header = Vec::with_capacity(HEADER_SIZE);
+    reader
+        .by_ref()
+        .take(HEADER_SIZE as u64)
+        .read_to_end(&mut header)
+        .map_err(io_error("read archive header from", input_path))?;
+    let metadata = parse_header(&header)?;
+    let tree = metadata.validated_tree()?;
+    let expected = HEADER_SIZE + required_payload_bytes(metadata.valid_bits)?;
+    if archive_size != expected as u64 {
+        return Err(FileManagerError::InvalidArchiveLength {
+            actual: archive_size as usize,
+            expected,
+        });
+    }
 
-    let compressed_size = u64::try_from(archive_bytes.len())
-        .map_err(|_| CompressionError::ArithmeticOverflow("converting archive length"))?;
+    write_file_safely(output_path, |writer| {
+        let mut decoder = Decoder::new(&metadata, tree.as_ref());
+        let mut decoded = Vec::new();
+        loop {
+            let chunk = reader
+                .fill_buf()
+                .map_err(io_error("read archive", input_path))?;
+            if chunk.is_empty() {
+                break;
+            }
+            decoded.clear();
+            decoder.decode_chunk(chunk, &mut decoded)?;
+            writer
+                .write_all(&decoded)
+                .map_err(io_error("write restored file", output_path))?;
+            let consumed = chunk.len();
+            reader.consume(consumed);
+        }
+        decoder.finish()?;
+        Ok(())
+    })?;
 
     Ok(OperationSummary {
         output_path: output_path.to_path_buf(),
         stats: CompressionStats::new(
             OperationKind::Decompress,
             metadata.original_size,
-            compressed_size,
-            duration,
+            archive_size,
+            start.elapsed(),
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("rustzip_{name}_{}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn file_and_memory_formats_match_for_a_multichunk_single_symbol_file() {
+        let dir = TestDir::new("single");
+        let original = dir.0.join("بيانات.bin");
+        let archive = suggest_compressed_path(&original);
+        let restored = dir.0.join("restored.bin");
+        let bytes = vec![0xff; 100_003];
+        fs::write(&original, &bytes).unwrap();
+        let written = compress_file(&original, &archive).unwrap();
+        let expected = serialize_archive(&compress(&bytes).unwrap());
+        assert_eq!(fs::read(&archive).unwrap(), expected);
+        let read = decompress_file(&archive, &restored).unwrap();
+        assert_eq!(written.stats.compressed_size, expected.len() as u64);
+        assert_eq!(read.stats.compressed_size, expected.len() as u64);
+        assert!(verify_restored_file(&original, &restored).unwrap());
+    }
+
+    #[test]
+    fn verification_detects_reordered_bytes_different_lengths_and_missing_files() {
+        let dir = TestDir::new("verification");
+        let original = dir.0.join("original");
+        let restored = dir.0.join("restored");
+        fs::write(&original, b"AB").unwrap();
+        assert!(matches!(
+            verify_restored_file(&original, &restored),
+            Err(FileManagerError::Io { .. })
+        ));
+        // Both AB and BA have the same frequency table and bit count.
+        for changed in [b"BA".as_slice(), b"A", b"ABC"] {
+            fs::write(&restored, changed).unwrap();
+            assert!(!verify_restored_file(&original, &restored).unwrap());
+        }
+    }
+
+    #[test]
+    fn late_corruption_leaves_no_output_or_temporary_file() {
+        let dir = TestDir::new("late_corruption");
+        let archive = dir.0.join("bad.rz");
+        let restored = dir.0.join("restored");
+        let mut bytes = serialize_archive(&compress(&b"AB".repeat(50_000)).unwrap());
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&archive, &bytes).unwrap();
+        assert!(matches!(
+            decompress_file(&archive, &restored),
+            Err(FileManagerError::Decompression(
+                DecompressionError::DecodedFrequencyMismatch { .. }
+            ))
+        ));
+        assert!(!restored.exists());
+        assert_eq!(fs::read(&archive).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn refuses_a_destination_created_while_writing() {
+        let dir = TestDir::new("destination_race");
+        let output = dir.0.join("output");
+        let result = write_file_safely(&output, |writer| {
+            writer.write_all(b"new bytes").unwrap();
+            fs::write(&output, b"keep me").unwrap();
+            Ok(())
+        });
+        assert!(matches!(
+            result,
+            Err(FileManagerError::OutputAlreadyExists(_))
+        ));
+        assert_eq!(fs::read(&output).unwrap(), b"keep me");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn copy_fallback_also_refuses_to_overwrite() {
+        let dir = TestDir::new("copy_fallback");
+        let temp = dir.0.join("temporary");
+        let output = dir.0.join("restored");
+        fs::write(&temp, b"original").unwrap();
+        copy_to_new_file(&temp, &output).unwrap();
+        fs::write(&temp, b"changed").unwrap();
+        assert_eq!(
+            copy_to_new_file(&temp, &output).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"original");
+    }
 }
