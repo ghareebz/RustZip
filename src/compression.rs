@@ -7,7 +7,7 @@
 //! - Recursively generate variable-length prefix-free codes (`Vec<bool>`).
 //! - Encode input bytes and pack bits MSB-first into a `Vec<u8>` payload.
 
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::error::Error;
 use std::fmt;
@@ -20,7 +20,7 @@ pub const MAX_FILE_SIZE: u64 = 100 * 1024 * 1024;
 pub enum CompressionError {
     /// Input exceeds [`MAX_FILE_SIZE`].
     InputTooLarge { size: u64, max: u64 },
-    /// Checked arithmetic overflow while summing frequencies or bit counts.
+    /// Checked arithmetic overflow while counting bytes or building the tree.
     ArithmeticOverflow(&'static str),
     /// Internal invariant failure (for example, missing code for an input byte).
     MissingCode(u8),
@@ -62,9 +62,10 @@ pub struct CompressedData {
 
 /// Internal Huffman node shared with `decompression` via `pub(crate)`.
 ///
-/// Nodes are ordered deterministically by `(frequency, min_byte)` so that the
-/// encoder and decoder always construct identical trees from the same table.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Field order matters for derived ordering. Active subtrees have disjoint
+/// leaves, so (frequency, min_byte) always breaks ties in the heap. Comparing
+/// kind last keeps ordering consistent with equality across separate trees.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct HuffmanNode {
     pub(crate) frequency: u64,
     pub(crate) min_byte: u8,
@@ -72,7 +73,7 @@ pub(crate) struct HuffmanNode {
 }
 
 /// Variant indicating whether a tree node is a leaf symbol or an internal branch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum NodeKind {
     Leaf(u8),
     Internal {
@@ -81,21 +82,9 @@ pub(crate) enum NodeKind {
     },
 }
 
-impl Ord for HuffmanNode {
-    fn cmp(&self, other: &Self) -> Ordering {
-        (self.frequency, self.min_byte).cmp(&(other.frequency, other.min_byte))
-    }
-}
-
-impl PartialOrd for HuffmanNode {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 /// Counts occurrences of every byte in `input` using a `HashMap<u8, u64>`.
 pub fn count_frequencies(input: &[u8]) -> Result<HashMap<u8, u64>, CompressionError> {
-    let mut map: HashMap<u8, u64> = HashMap::new();
+    let mut map: HashMap<u8, u64> = HashMap::with_capacity(input.len().min(256));
     for &byte in input {
         let entry = map.entry(byte).or_insert(0);
         *entry = entry
@@ -135,22 +124,15 @@ pub(crate) fn build_huffman_tree(
         }
     }
 
-    if heap.is_empty() {
-        return Ok(None);
-    }
-
-    while heap.len() > 1 {
-        let Some(Reverse(left)) = heap.pop() else {
-            break;
-        };
+    while let Some(Reverse(left)) = heap.pop() {
+        // The final node is the root. Otherwise merge the two lightest trees.
         let Some(Reverse(right)) = heap.pop() else {
             return Ok(Some(left));
         };
 
-        let combined_frequency = left
-            .frequency
-            .checked_add(right.frequency)
-            .ok_or(CompressionError::ArithmeticOverflow("combining node frequencies"))?;
+        let combined_frequency = left.frequency.checked_add(right.frequency).ok_or(
+            CompressionError::ArithmeticOverflow("combining node frequencies"),
+        )?;
         let combined_min = left.min_byte.min(right.min_byte);
 
         heap.push(Reverse(HuffmanNode {
@@ -163,32 +145,30 @@ pub(crate) fn build_huffman_tree(
         }));
     }
 
-    Ok(heap.pop().map(|Reverse(node)| node))
+    Ok(None)
 }
+
+/// Index directly by byte during encoding. Absent bytes have an empty code.
+type CodeTable = [Vec<bool>; 256];
 
 /// Generates prefix-free binary codes for every leaf symbol in `root`.
 ///
 /// Left edge = `false` (0), right edge = `true` (1).
 /// Single-symbol trees assign the single symbol the 1-bit code `[false]` (0).
-pub(crate) fn generate_codes(root: &HuffmanNode) -> HashMap<u8, Vec<bool>> {
-    let mut codes = HashMap::new();
-    match &root.kind {
-        NodeKind::Leaf(byte) => {
-            // Single-symbol convention: encode the sole symbol as bit 0.
-            codes.insert(*byte, vec![false]);
-        }
-        NodeKind::Internal { .. } => {
-            let mut current_path = Vec::new();
-            collect_codes(root, &mut current_path, &mut codes);
-        }
-    }
+fn generate_codes(root: &HuffmanNode) -> CodeTable {
+    let mut codes = std::array::from_fn(|_| Vec::new());
+    collect_codes(root, &mut Vec::new(), &mut codes);
     codes
 }
 
-fn collect_codes(node: &HuffmanNode, path: &mut Vec<bool>, codes: &mut HashMap<u8, Vec<bool>>) {
+fn collect_codes(node: &HuffmanNode, path: &mut Vec<bool>, codes: &mut CodeTable) {
     match &node.kind {
         NodeKind::Leaf(byte) => {
-            codes.insert(*byte, path.clone());
+            codes[usize::from(*byte)] = if path.is_empty() {
+                vec![false]
+            } else {
+                path.clone()
+            };
         }
         NodeKind::Internal { left, right } => {
             path.push(false);
@@ -205,25 +185,33 @@ fn collect_codes(node: &HuffmanNode, path: &mut Vec<bool>, codes: &mut HashMap<u
 /// Encodes `input` bytes using MSB-first bit packing according to `codes`.
 ///
 /// Returns `(packed_payload, valid_bit_count)`.
-fn pack_bits(input: &[u8], codes: &HashMap<u8, Vec<bool>>) -> Result<(Vec<u8>, u64), CompressionError> {
-    let mut payload: Vec<u8> = Vec::new();
+fn pack_bits(
+    input: &[u8],
+    frequencies: &[u64; 256],
+    codes: &CodeTable,
+) -> Result<(Vec<u8>, u64), CompressionError> {
+    // Each occurrence contributes the length of its code. Compute the exact
+    // allocation once, before walking the input, even for non-byte-aligned data.
+    let mut valid_bits = 0u64;
+    for (index, &count) in frequencies.iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let length = codes[index].len() as u64;
+        if length == 0 {
+            return Err(CompressionError::MissingCode(index as u8));
+        }
+        // At most MAX_FILE_SIZE input bytes and 255 bits per code.
+        valid_bits += count * length;
+    }
+    let mut payload = Vec::with_capacity(valid_bits.div_ceil(8) as usize);
     let mut current_byte: u8 = 0;
     let mut bits_in_current: u8 = 0;
-    let mut valid_bits: u64 = 0;
 
     for &byte in input {
-        let code = codes
-            .get(&byte)
-            .ok_or(CompressionError::MissingCode(byte))?;
-        for &bit in code {
-            if bit {
-                let shift = 7 - bits_in_current;
-                current_byte |= 1u8 << shift;
-            }
+        for &bit in &codes[usize::from(byte)] {
+            current_byte |= u8::from(bit) << (7 - bits_in_current);
             bits_in_current += 1;
-            valid_bits = valid_bits
-                .checked_add(1)
-                .ok_or(CompressionError::ArithmeticOverflow("counting encoded bits"))?;
 
             if bits_in_current == 8 {
                 payload.push(current_byte);
@@ -253,30 +241,15 @@ pub fn compress(input: &[u8]) -> Result<CompressedData, CompressionError> {
         });
     }
 
-    if input.is_empty() {
-        return Ok(CompressedData {
-            frequencies: [0u64; 256],
-            original_size: 0,
-            valid_bits: 0,
-            payload: Vec::new(),
-        });
-    }
-
-    let freq_map = count_frequencies(input)?;
-    let frequencies = frequency_map_to_table(&freq_map);
-    let tree = build_huffman_tree(&frequencies)?;
-
-    let Some(root) = tree else {
-        return Ok(CompressedData {
-            frequencies,
-            original_size,
-            valid_bits: 0,
-            payload: Vec::new(),
-        });
+    let frequencies = frequency_map_to_table(&count_frequencies(input)?);
+    let (payload, valid_bits) = match build_huffman_tree(&frequencies)? {
+        None => (Vec::new(), 0),
+        // A single symbol always uses one zero bit. Skip the second input scan.
+        Some(root) if matches!(root.kind, NodeKind::Leaf(_)) => {
+            (vec![0; input.len().div_ceil(8)], original_size)
+        }
+        Some(root) => pack_bits(input, &frequencies, &generate_codes(&root))?,
     };
-
-    let codes = generate_codes(&root);
-    let (payload, valid_bits) = pack_bits(input, &codes)?;
 
     Ok(CompressedData {
         frequencies,
@@ -345,7 +318,33 @@ mod tests {
         let compressed = compress(data).unwrap();
         assert_eq!(compressed.original_size, 4);
         assert_eq!(compressed.valid_bits, 8);
-        assert_eq!(compressed.payload.len(), 1);
+        // A=00, B=01, C=10, D=11. This also fixes the ordering of tied branches.
+        assert_eq!(compressed.payload, [0b0001_1011]);
+    }
+
+    #[test]
+    fn tree_ordering_agrees_with_equality_across_different_trees() {
+        // Both roots have frequency 2 and minimum byte 'A', but only one is a leaf.
+        let root = |input: &[u8]| {
+            let table = frequency_map_to_table(&count_frequencies(input).unwrap());
+            build_huffman_tree(&table).unwrap().unwrap()
+        };
+        let leaf = root(b"AA");
+        let branch = root(b"AB");
+        assert_ne!(leaf, branch);
+        assert_ne!(leaf.cmp(&branch), std::cmp::Ordering::Equal);
+        assert_eq!(branch.cmp(&branch.clone()), std::cmp::Ordering::Equal);
+    }
+
+    #[test]
+    fn tree_rejects_overflow_when_merging_frequencies() {
+        let mut table = [0; 256];
+        table[0] = u64::MAX;
+        table[255] = 1;
+        assert!(matches!(
+            build_huffman_tree(&table),
+            Err(CompressionError::ArithmeticOverflow(_))
+        ));
     }
 
     #[test]
@@ -373,7 +372,7 @@ mod tests {
         assert_eq!(compressed.original_size, 256);
         assert!(compressed.frequencies.iter().all(|&c| c == 1));
         assert_eq!(compressed.valid_bits, 256 * 8);
-        assert_eq!(compressed.payload.len(), 256);
+        assert_eq!(compressed.payload, data);
     }
 
     #[test]
@@ -414,7 +413,32 @@ mod tests {
         // Frequencies: c=1, b=2, a=3. Tree: a=0 (1 bit), c=10 (2 bits), b=11 (2 bits).
         // Total bits = 3*1 + 2*2 + 1*2 = 9 bits.
         assert_eq!(compressed.valid_bits, 9);
-        assert_eq!(compressed.payload.len(), 2);
+        // The last symbol starts in one byte and finishes in the next.
+        assert_eq!(compressed.payload, [0x1f, 0x00]);
+    }
+
+    #[test]
+    fn packs_codes_longer_than_one_byte_without_losing_bits() {
+        // Fibonacci frequencies produce a skewed tree with 11-bit codes.
+        let counts = [1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144];
+        let mut input = Vec::new();
+        for (byte, count) in counts.into_iter().enumerate() {
+            input.extend(std::iter::repeat_n(byte as u8, count));
+        }
+        let compressed = compress(&input).unwrap();
+        let root = build_huffman_tree(&compressed.frequencies)
+            .unwrap()
+            .unwrap();
+        let codes = generate_codes(&root);
+        assert_eq!(codes[0].len(), 11);
+        let expected: Vec<bool> = input
+            .iter()
+            .flat_map(|&byte| codes[usize::from(byte)].iter().copied())
+            .collect();
+        assert_eq!(
+            unpack_msb_bits(&compressed.payload, compressed.valid_bits),
+            expected
+        );
     }
 
     #[test]
@@ -425,7 +449,8 @@ mod tests {
         let tree = build_huffman_tree(&table).unwrap().unwrap();
         let codes = generate_codes(&tree);
 
-        let all_codes: Vec<&Vec<bool>> = codes.values().collect();
+        let all_codes: Vec<_> = codes.iter().filter(|code| !code.is_empty()).collect();
+        assert_eq!(all_codes.len(), map.len());
         let unique_count: HashSet<&Vec<bool>> = all_codes.iter().copied().collect();
         assert_eq!(all_codes.len(), unique_count.len());
 
