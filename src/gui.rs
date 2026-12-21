@@ -108,15 +108,15 @@ impl RustZipApp {
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.worker_rx = None;
-                self.status = StatusMessage::Error(
-                    "Background worker terminated unexpectedly.".to_string(),
-                );
+                self.status =
+                    StatusMessage::Error("Background worker terminated unexpectedly.".to_string());
             }
         }
     }
 
     fn start_compression(&mut self, ctx: &egui::Context) {
-        let (Some(input), Some(output)) = (self.compress_input.clone(), self.compress_output.clone())
+        let (Some(input), Some(output)) =
+            (self.compress_input.clone(), self.compress_output.clone())
         else {
             return;
         };
@@ -136,9 +136,10 @@ impl RustZipApp {
     }
 
     fn start_decompression(&mut self, ctx: &egui::Context) {
-        let (Some(input), Some(output)) =
-            (self.decompress_input.clone(), self.decompress_output.clone())
-        else {
+        let (Some(input), Some(output)) = (
+            self.decompress_input.clone(),
+            self.decompress_output.clone(),
+        ) else {
             return;
         };
 
@@ -363,7 +364,9 @@ impl RustZipApp {
                     ui.label("Ready.");
                 }
                 StatusMessage::Running(text) => {
-                    ui.label(egui::RichText::new(*text).color(egui::Color32::from_rgb(200, 150, 40)));
+                    ui.label(
+                        egui::RichText::new(*text).color(egui::Color32::from_rgb(200, 150, 40)),
+                    );
                 }
                 StatusMessage::Success(text) => {
                     ui.label(egui::RichText::new(text).color(egui::Color32::from_rgb(40, 160, 80)));

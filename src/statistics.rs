@@ -135,24 +135,16 @@ mod tests {
 
     #[test]
     fn negative_space_savings_for_small_files() {
-        let stats = CompressionStats::new(
-            OperationKind::Compress,
-            100,
-            2100,
-            Duration::from_millis(5),
-        );
+        let stats =
+            CompressionStats::new(OperationKind::Compress, 100, 2100, Duration::from_millis(5));
         assert_eq!(stats.format_savings(), "-2000.00%");
         assert_eq!(stats.format_ratio(), "0.05:1");
     }
 
     #[test]
     fn empty_original_file_is_na() {
-        let stats = CompressionStats::new(
-            OperationKind::Compress,
-            0,
-            2069,
-            Duration::from_millis(1),
-        );
+        let stats =
+            CompressionStats::new(OperationKind::Compress, 0, 2069, Duration::from_millis(1));
         assert!(stats.compression_ratio().is_none());
         assert!(stats.space_savings_percent().is_none());
         assert_eq!(stats.format_ratio(), "N/A");

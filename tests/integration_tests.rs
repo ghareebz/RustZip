@@ -103,7 +103,9 @@ fn test_06_utf8_text() {
 
 #[test]
 fn test_07_non_utf8_binary_data() {
-    let data = vec![0x80, 0xFE, 0xFF, 0xC3, 0x28, 0xA0, 0xA1, 0xE2, 0x82, 0x28, 0x00, 0x1B];
+    let data = vec![
+        0x80, 0xFE, 0xFF, 0xC3, 0x28, 0xA0, 0xA1, 0xE2, 0x82, 0x28, 0x00, 0x1B,
+    ];
     assert_round_trip("non_utf8", &data);
 }
 
@@ -166,7 +168,10 @@ fn test_16_invalid_magic_header() {
     let compressed = compress(b"valid content").unwrap();
     let mut archive = serialize_archive(&compressed);
     archive[0..4].copy_from_slice(b"NOPE");
-    assert!(matches!(parse_archive(&archive), Err(FileManagerError::InvalidMagic)));
+    assert!(matches!(
+        parse_archive(&archive),
+        Err(FileManagerError::InvalidMagic)
+    ));
 }
 
 #[test]
