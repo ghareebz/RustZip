@@ -1,0 +1,79 @@
+RustZip Sample Text File
+=========================
+
+Huffman coding is a classic lossless data compression algorithm developed by
+David A. Huffman in 1952. It assigns variable-length prefix-free binary codes
+to symbols based on their frequencies: frequently occurring bytes receive
+shorter bit sequences, while rarer bytes receive longer bit sequences.
+
+Because no code is a prefix of any other code, the compressed bitstream can be
+decoded unambiguously without delimiters. When the exact original frequency
+table is stored in the archive header alongside the valid bit count, both the
+compressor and decompressor reconstruct the exact same deterministic Huffman
+tree.
+
+This sample file repeats common words and phrases so that Huffman coding can
+achieve measurable space savings even after accounting for the 2069-byte .rz
+archive header.
+
+Huffman coding is lossless.
+Huffman coding is deterministic.
+Huffman coding is prefix-free.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.
+RustZip implements Huffman coding from scratch in safe Rust.

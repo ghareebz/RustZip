@@ -1,0 +1,10 @@
+[package]
+name = "rustzip"
+version = "1.0.0"
+edition = "2021"
+description = "Lossless file compression and decompression desktop application using Huffman coding from scratch"
+authors = ["RustZip University Team"]
+
+[dependencies]
+eframe = "0.29.1"
+rfd = "0.15"
