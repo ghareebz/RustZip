@@ -1,12 +1,7 @@
 //! Member 2: File I/O and `.rz` archive serialization/parsing.
 //!
-//! Archive format (Version 1, 2069-byte header, little-endian):
-//! - Bytes    0..4    : ASCII magic identifier `"RZIP"`
-//! - Byte     4       : Format version (`1`)
-//! - Bytes    5..13   : Original uncompressed size (`u64`, LE)
-//! - Bytes   13..2061 : Frequency table (256 × `u64`, LE)
-//! - Bytes 2061..2069 : Valid encoded bit count (`u64`, LE)
-//! - Bytes 2069..     : Huffman-encoded binary payload (MSB-first, zero-padded)
+//! Version 2 stores only nonzero counts. Version 1 remains readable.
+//! See README.md for field offsets and compatibility.
 
 use std::error::Error;
 use std::fmt;
@@ -26,7 +21,7 @@ use crate::statistics::{CompressionStats, OperationKind};
 pub const MAGIC: &[u8; 4] = b"RZIP";
 
 /// Supported `.rz` archive format version.
-pub const FORMAT_VERSION: u8 = 1;
+pub const FORMAT_VERSION: u8 = 2;
 
 /// Fixed byte length of the Version 1 archive header (`4 + 1 + 8 + 2048 + 8`).
 pub const HEADER_SIZE: usize = 2069;
@@ -48,12 +43,22 @@ pub enum FileManagerError {
     InvalidMagic,
     /// Archive format version is not supported.
     UnsupportedVersion(u8),
-    /// Archive is shorter than the 2069-byte header.
-    TruncatedHeader { actual: usize, expected: usize },
+    InvalidTable,
+    /// Archive is shorter than its declared header.
+    TruncatedHeader {
+        actual: usize,
+        expected: usize,
+    },
     /// Archive payload is shorter or longer than declared by `valid_bits`.
-    InvalidArchiveLength { actual: usize, expected: usize },
+    InvalidArchiveLength {
+        actual: usize,
+        expected: usize,
+    },
     /// Input exceeds the size limit for an original or a complete archive.
-    InputTooLarge { size: u64, max: u64 },
+    InputTooLarge {
+        size: u64,
+        max: u64,
+    },
     /// Compression engine error.
     Compression(CompressionError),
     /// Decompression engine error.
@@ -79,13 +84,14 @@ impl fmt::Display for FileManagerError {
                     path.display()
                 )
             }
+            Self::InvalidTable => write!(f, "Invalid compact frequency table."),
             Self::InvalidMagic => {
                 write!(f, "Invalid archive: missing 'RZIP' magic header.")
             }
             Self::UnsupportedVersion(version) => {
                 write!(
                     f,
-                    "Unsupported archive version {version}. Only version {FORMAT_VERSION} is supported."
+                    "Unsupported archive version {version}. Supported versions are 1 and {FORMAT_VERSION}."
                 )
             }
             Self::TruncatedHeader { actual, expected } => {
@@ -139,8 +145,8 @@ impl From<DecompressionError> for FileManagerError {
         match err {
             DecompressionError::PayloadSizeMismatch { actual, expected } => {
                 Self::InvalidArchiveLength {
-                    actual: HEADER_SIZE.saturating_add(actual),
-                    expected: HEADER_SIZE.saturating_add(expected),
+                    actual: actual,
+                    expected: expected,
                 }
             }
             _ => Self::Decompression(err),
@@ -189,61 +195,118 @@ pub fn suggest_decompressed_path(input_path: &Path) -> PathBuf {
     }
 }
 
-/// The disk and in-memory writers share this exact v1 header layout.
-fn archive_header(data: &CompressedData) -> [u8; HEADER_SIZE] {
-    let mut header = [0; HEADER_SIZE];
-    header[..VERSION_OFFSET].copy_from_slice(MAGIC);
-    header[VERSION_OFFSET] = FORMAT_VERSION;
-    header[ORIGINAL_SIZE_OFFSET..FREQ_TABLE_OFFSET]
-        .copy_from_slice(&data.original_size.to_le_bytes());
-    for (i, count) in data.frequencies.iter().enumerate() {
-        let offset = FREQ_TABLE_OFFSET + i * 8;
-        header[offset..offset + 8].copy_from_slice(&count.to_le_bytes());
+const PREFIX: usize = 23;
+fn count_width(size: u64) -> usize {
+    match size {
+        0..=255 => 1,
+        256..=65535 => 2,
+        65536..=4294967295 => 4,
+        _ => 8,
     }
-    header[VALID_BITS_OFFSET..].copy_from_slice(&data.valid_bits.to_le_bytes());
-    header
 }
-
-/// Serialize a compressed buffer for callers that need an in-memory archive.
+fn archive_header(data: &CompressedData) -> Vec<u8> {
+    let mut h = MAGIC.to_vec();
+    h.push(FORMAT_VERSION);
+    h.extend(data.original_size.to_le_bytes());
+    h.extend(data.valid_bits.to_le_bytes());
+    let used = data.frequencies.iter().filter(|&&n| n != 0).count();
+    h.extend((used as u16).to_le_bytes());
+    let width = count_width(data.original_size);
+    for (symbol, &count) in data.frequencies.iter().enumerate() {
+        if count != 0 {
+            h.push(symbol as u8);
+            h.extend_from_slice(&count.to_le_bytes()[..width]);
+        }
+    }
+    h
+}
 pub fn serialize_archive(data: &CompressedData) -> Vec<u8> {
-    let mut archive = Vec::with_capacity(HEADER_SIZE + data.payload.len());
-    archive.extend_from_slice(&archive_header(data));
-    archive.extend_from_slice(&data.payload);
-    archive
+    let mut bytes = archive_header(data);
+    bytes.extend_from_slice(&data.payload);
+    bytes
 }
 
-fn parse_header(bytes: &[u8]) -> Result<ArchiveMetadata, FileManagerError> {
-    if bytes.len() < HEADER_SIZE {
-        return Err(FileManagerError::TruncatedHeader {
-            actual: bytes.len(),
-            expected: HEADER_SIZE,
-        });
-    }
+// Read exactly the declared header so a streaming decoder starts at the first payload byte.
+fn read_header(
+    mut reader: impl Read,
+    path: &Path,
+) -> Result<(ArchiveMetadata, usize), FileManagerError> {
+    let mut bytes = Vec::new();
+    let mut fill = |buf: &mut Vec<u8>, end: usize| -> Result<(), FileManagerError> {
+        let remaining = end - buf.len();
+        reader
+            .by_ref()
+            .take(remaining as u64)
+            .read_to_end(buf)
+            .map_err(io_error("read archive header from", path))?;
+        if buf.len() != end {
+            return Err(FileManagerError::TruncatedHeader {
+                actual: buf.len(),
+                expected: end,
+            });
+        }
+        Ok(())
+    };
+    fill(&mut bytes, 5)?;
     if &bytes[..VERSION_OFFSET] != MAGIC {
         return Err(FileManagerError::InvalidMagic);
     }
     let version = bytes[VERSION_OFFSET];
-    if version != FORMAT_VERSION {
-        return Err(FileManagerError::UnsupportedVersion(version));
-    }
-
-    let read_u64 = |offset| {
-        let mut field = [0; 8];
-        field.copy_from_slice(&bytes[offset..offset + 8]);
-        u64::from_le_bytes(field)
+    let prefix = match version {
+        1 => HEADER_SIZE,
+        FORMAT_VERSION => PREFIX,
+        _ => return Err(FileManagerError::UnsupportedVersion(version)),
     };
-    Ok(ArchiveMetadata {
-        original_size: read_u64(ORIGINAL_SIZE_OFFSET),
-        frequencies: std::array::from_fn(|i| read_u64(FREQ_TABLE_OFFSET + 8 * i)),
-        valid_bits: read_u64(VALID_BITS_OFFSET),
-    })
+    fill(&mut bytes, prefix)?;
+    let field = |offset: usize| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    let original_size = field(ORIGINAL_SIZE_OFFSET);
+    let mut frequencies = [0u64; 256];
+    let valid_bits;
+    if version == 1 {
+        valid_bits = field(VALID_BITS_OFFSET);
+        for (i, count) in frequencies.iter_mut().enumerate() {
+            *count = field(FREQ_TABLE_OFFSET + 8 * i);
+        }
+    } else {
+        valid_bits = field(13);
+        let used = u16::from_le_bytes([bytes[21], bytes[22]]) as usize;
+        if used > 256 || original_size > MAX_FILE_SIZE {
+            return Err(FileManagerError::InvalidTable);
+        }
+        let stride = 1 + count_width(original_size);
+        fill(&mut bytes, PREFIX + used * stride)?;
+        for entry in bytes[PREFIX..].chunks_exact(stride) {
+            let slot = &mut frequencies[entry[0] as usize];
+            let mut raw = [0; 8];
+            raw[..stride - 1].copy_from_slice(&entry[1..]);
+            let count = u64::from_le_bytes(raw);
+            if *slot != 0 || count == 0 {
+                return Err(FileManagerError::InvalidTable);
+            }
+            *slot = count;
+        }
+    }
+    Ok((
+        ArchiveMetadata {
+            original_size,
+            frequencies,
+            valid_bits,
+        },
+        bytes.len(),
+    ))
 }
-
-/// Parse a complete in-memory archive and validate its structure.
 pub fn parse_archive(bytes: &[u8]) -> Result<(ArchiveMetadata, Vec<u8>), FileManagerError> {
-    let metadata = parse_header(bytes)?;
-    let payload = &bytes[HEADER_SIZE..];
-    validate_metadata_and_payload(&metadata, payload)?;
+    let (metadata, len) = read_header(bytes, Path::new("<memory>"))?;
+    let payload = &bytes[len..];
+    validate_metadata_and_payload(&metadata, payload).map_err(|error| match error {
+        DecompressionError::PayloadSizeMismatch { actual, expected } => {
+            FileManagerError::InvalidArchiveLength {
+                actual: len.saturating_add(actual),
+                expected: len.saturating_add(expected),
+            }
+        }
+        other => FileManagerError::from(other),
+    })?;
     Ok((metadata, payload.to_vec()))
 }
 
@@ -398,30 +461,53 @@ fn write_file_safely(
     result
 }
 
-/// Compress a file without making a second copy of the entire payload.
-pub fn compress_file(
-    input_path: &Path,
-    output_path: &Path,
-) -> Result<OperationSummary, FileManagerError> {
-    validate_paths(input_path, output_path)?;
+pub struct PreparedArchive {
+    output: PathBuf,
+    data: CompressedData,
+    header: Vec<u8>,
+    elapsed: std::time::Duration,
+}
+impl PreparedArchive {
+    pub fn sizes(&self) -> (u64, u64) {
+        (
+            self.data.original_size,
+            (self.header.len() + self.data.payload.len()) as u64,
+        )
+    }
+    pub fn save(self) -> Result<OperationSummary, FileManagerError> {
+        let start = Instant::now();
+        let (original, total) = self.sizes();
+        write_file_safely(&self.output, |writer| {
+            writer
+                .write_all(&self.header)
+                .and_then(|()| writer.write_all(&self.data.payload))
+                .map_err(io_error("write archive", &self.output))
+        })?;
+        Ok(OperationSummary {
+            output_path: self.output,
+            stats: CompressionStats::new(
+                OperationKind::Compress,
+                original,
+                total,
+                self.elapsed + start.elapsed(),
+            ),
+        })
+    }
+}
+pub fn prepare_archive(input: &Path, output: &Path) -> Result<PreparedArchive, FileManagerError> {
+    validate_paths(input, output)?;
     let start = Instant::now();
-    let compressed = compress(&read_original(input_path)?)?;
-    write_file_safely(output_path, |writer| {
-        writer
-            .write_all(&archive_header(&compressed))
-            .and_then(|()| writer.write_all(&compressed.payload))
-            .map_err(io_error("write archive", output_path))
-    })?;
-
-    Ok(OperationSummary {
-        output_path: output_path.to_path_buf(),
-        stats: CompressionStats::new(
-            OperationKind::Compress,
-            compressed.original_size,
-            (HEADER_SIZE + compressed.payload.len()) as u64,
-            start.elapsed(),
-        ),
+    let data = compress(&read_original(input)?)?;
+    let header = archive_header(&data);
+    Ok(PreparedArchive {
+        output: output.to_owned(),
+        data,
+        header,
+        elapsed: start.elapsed(),
     })
+}
+pub fn compress_file(input: &Path, output: &Path) -> Result<OperationSummary, FileManagerError> {
+    prepare_archive(input, output)?.save()
 }
 
 /// Validate the header first, then decode bounded chunks into a temporary file.
@@ -435,15 +521,9 @@ pub fn decompress_file(
     // Huffman minimizes the total bit count. Fixed 8-bit codes are always
     // possible for 256 symbols, so a valid payload never exceeds the input.
     let (mut reader, archive_size) = open_bounded(input_path, HEADER_SIZE as u64 + MAX_FILE_SIZE)?;
-    let mut header = Vec::with_capacity(HEADER_SIZE);
-    reader
-        .by_ref()
-        .take(HEADER_SIZE as u64)
-        .read_to_end(&mut header)
-        .map_err(io_error("read archive header from", input_path))?;
-    let metadata = parse_header(&header)?;
+    let (metadata, header_len) = read_header(&mut reader, input_path)?;
     let tree = metadata.validated_tree()?;
-    let expected = HEADER_SIZE + required_payload_bytes(metadata.valid_bits)?;
+    let expected = header_len + required_payload_bytes(metadata.valid_bits)?;
     if archive_size != expected as u64 {
         return Err(FileManagerError::InvalidArchiveLength {
             actual: archive_size as usize,

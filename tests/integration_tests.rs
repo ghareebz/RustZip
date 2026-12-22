@@ -149,7 +149,7 @@ fn test_14_small_file_below_header_size() {
     let data = b"tiny";
     let compressed = compress(data).unwrap();
     let archive = serialize_archive(&compressed);
-    assert!(archive.len() > HEADER_SIZE);
+    assert!(archive.len() < HEADER_SIZE);
     assert!(archive.len() > data.len());
     assert_round_trip("below_header", data);
 }
@@ -181,7 +181,7 @@ fn test_17_unsupported_version() {
     archive[4] = FORMAT_VERSION + 1;
     assert!(matches!(
         parse_archive(&archive),
-        Err(FileManagerError::UnsupportedVersion(2))
+        Err(FileManagerError::UnsupportedVersion(3))
     ));
 }
 
@@ -220,7 +220,7 @@ fn test_20_extra_payload_bytes() {
 fn test_21_invalid_frequency_sum() {
     let compressed = compress(b"hello").unwrap();
     let mut archive = serialize_archive(&compressed);
-    archive[13..21].copy_from_slice(&5u64.to_le_bytes());
+    archive[24] = 5;
     assert!(matches!(
         parse_archive(&archive),
         Err(FileManagerError::Decompression(
@@ -233,7 +233,7 @@ fn test_21_invalid_frequency_sum() {
 fn test_22_incorrect_valid_bit_count() {
     let compressed = compress(b"hello world").unwrap();
     let mut archive = serialize_archive(&compressed);
-    archive[2061..2069].copy_from_slice(&1u64.to_le_bytes());
+    archive[13..21].copy_from_slice(&1u64.to_le_bytes());
     assert!(matches!(
         parse_archive(&archive),
         Err(FileManagerError::Decompression(
@@ -325,16 +325,10 @@ fn test_29_header_format_offsets_match_spec() {
     let orig_size = u64::from_le_bytes(archive[5..13].try_into().unwrap());
     assert_eq!(orig_size, 6);
 
-    let a_freq = u64::from_le_bytes(
-        archive[13 + (b'a' as usize) * 8..13 + (b'a' as usize + 1) * 8]
-            .try_into()
-            .unwrap(),
-    );
-    assert_eq!(a_freq, 3);
-
-    let valid_bits = u64::from_le_bytes(archive[2061..2069].try_into().unwrap());
+    assert_eq!(&archive[21..29], &[3, 0, b'a', 3, b'b', 2, b'c', 1]);
+    let valid_bits = u64::from_le_bytes(archive[13..21].try_into().unwrap());
     assert_eq!(valid_bits, compressed.valid_bits);
-    assert_eq!(&archive[2069..], compressed.payload.as_slice());
+    assert_eq!(&archive[29..], compressed.payload.as_slice());
 }
 
 #[test]
@@ -349,4 +343,41 @@ fn test_30_source_file_preserved_on_error() {
     assert!(result.is_err());
     assert!(!output_path.exists());
     assert_eq!(fs::read(&bad_archive).unwrap(), garbage);
+}
+
+#[test]
+fn legacy_archive_and_compact_header_validation() {
+    let data = compress(b"hello").unwrap();
+    let mut old = b"RZIP".to_vec();
+    old.push(1);
+    old.extend(data.original_size.to_le_bytes());
+    for count in data.frequencies {
+        old.extend(count.to_le_bytes());
+    }
+    old.extend(data.valid_bits.to_le_bytes());
+    assert_eq!(old.len(), HEADER_SIZE);
+    old.extend_from_slice(&data.payload);
+    let (meta, payload) = parse_archive(&old).unwrap();
+    assert_eq!(
+        rustzip::decompression::decompress(&meta, &payload).unwrap(),
+        b"hello"
+    );
+    let mut bytes = serialize_archive(&data);
+    for len in 0..31 {
+        assert!(parse_archive(&bytes[..len]).is_err());
+    }
+    bytes[25] = bytes[23];
+    assert!(matches!(
+        parse_archive(&bytes),
+        Err(FileManagerError::InvalidTable)
+    ));
+    bytes[21..23].copy_from_slice(&257u16.to_le_bytes());
+    assert!(parse_archive(&bytes).is_err());
+}
+#[test]
+fn compact_count_width_boundaries() {
+    for size in [255, 256, 65535, 65536] {
+        let data = vec![42; size];
+        assert_round_trip("width", &data);
+    }
 }
