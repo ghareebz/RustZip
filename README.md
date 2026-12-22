@@ -61,7 +61,7 @@ In [gui.rs](src/gui.rs), `start_compression` and `start_decompression` move the 
 | `compress_file(input, output)` and `decompress_file(input, output)` | `Result<OperationSummary, FileManagerError>`. On success, use `summary.output_path` and `summary.stats`. On failure, display the error. |
 | `verify_restored_file(original, restored)` | `Ok(true)` for a byte-for-byte match, `Ok(false)` for different contents, or an I/O error. Both paths must be available. |
 
-**Verification is available in the library.** The GUI currently reports successful decoding after structural validation. It does not automatically compare against a separate original. If the team adds a verification control, let the user select the original and run the comparison in a worker.
+After decompressing, use **Verify against original** to select the source file for a byte-by-byte comparison. If compression increases the size, choose **Cancel** to discard the result or **Save anyway** to write it. The application excludes decision time from the elapsed time.
 
 ### Statistics examples
 
@@ -72,10 +72,10 @@ The file manager times reading, processing and writing. The GUI displays the las
 
 | Input | Archive size | Ratio | Space savings |
 | --- | --- | --- | --- |
-| Empty file | 2,069 bytes | N/A | N/A |
-| 8,192 copies of the same byte | 3,093 bytes | 2.65:1 | 62.24% |
+| Empty file | 23 bytes | N/A | N/A |
+| 8,192 copies of the same byte | 1,050 bytes | 7.80:1 | 87.18% |
 
-A tiny file or a file with nearly uniform byte frequencies can grow because the header costs 2,069 bytes. Negative savings are expected in that case.
+A tiny file or a file with nearly uniform byte frequencies can grow when the header exceeds the savings. Negative savings are expected in that case.
 
 ## Run the checks
 
@@ -89,7 +89,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo build --release --locked
 ```
 
-The current suite has **62 tests** across the following groups.
+The current suite has **69 tests** across the following groups.
 
 | Test group | Count | Coverage |
 | --- | ---: | --- |
@@ -97,7 +97,8 @@ The current suite has **62 tests** across the following groups.
 | [Decompression](src/decompression.rs) | 6 | Split codes, impossible bit counts, truncated streams and decoded frequencies |
 | [File management](src/file_manager.rs) | 5 | Streamed restoration, byte comparisons, output conflicts and cleanup after corruption |
 | [Statistics](src/statistics.rs) | 3 | Positive savings, negative savings and empty input |
-| [Integration](tests/integration_tests.rs) | 30 | File round trips, arbitrary binary data, archive layout and invalid inputs |
+| [GUI](src/gui.rs) | 5 | File selection, tabs, confirmation and verification |
+| [Integration](tests/integration_tests.rs) | 32 | File round trips, arbitrary binary data, archive layout and invalid inputs |
 
 Use `cargo test --locked --lib` for unit tests or `cargo test --locked --test integration_tests` for the end-to-end file tests.
 
@@ -118,7 +119,7 @@ Use `cargo test --locked --lib` for unit tests or `cargo test --locked --test in
 
 ### Member 2 · Decompression and file I/O
 
-1. `decompress_file` reads the fixed header. `validated_tree` checks the size limit and frequency sum, rebuilds the tree and calculates the exact bit count required by its leaf depths.
+1. `decompress_file` reads the version-specific header. `validated_tree` checks the size limit and frequency sum, rebuilds the tree and calculates the exact bit count required by its leaf depths.
 2. The file manager checks the archive length. `Decoder::decode_chunk` follows one tree edge per bit, emits a byte at each leaf and resumes from the root. If a code spans two reads, the decoder keeps its place in the tree.
 3. `Decoder::finish` checks that the last code is complete, the output size matches and every decoded frequency agrees with the header. The decoder also rejects nonzero padding.
 4. The file manager writes to a temporary sibling and publishes the result only after validation. It uses a hard link when available and an exclusively created destination for the copy fallback.
@@ -139,7 +140,13 @@ The nine valid bits are `0 0 0 11 11 10`. The payload is `00011111 00000000` in 
 
 ## Archive format
 
-RustZip v1 stores one file per archive. All multi-byte integers use little-endian byte order. The end of each range is exclusive.
+RustZip stores one file per archive. All multi-byte integers use little-endian byte order. The end of each range is exclusive.
+
+### Version 2 (new archives)
+
+Bytes 0?12 match the legacy layout below except that byte 4 is 2. Bytes 13?20 store the valid bit count (u64). Bytes 21?22 store the number of distinct symbols (u16, at most 256). Each entry contains one symbol byte followed by a nonzero little-endian count. Counts use 1 byte for original sizes through 255, 2 through 65,535, and 4 through 100 MiB. The packed payload follows the last entry. The header occupies 23 to 1,303 bytes. Older builds cannot read v2.
+
+### Version 1 (read only)
 
 | Byte range | Field | Representation |
 | --- | --- | --- |
@@ -150,8 +157,8 @@ RustZip v1 stores one file per archive. All multi-byte integers use little-endia
 | `2061..2069` | Valid bits | `u64`, excluding padding |
 | `2069..` | Payload | Exactly `ceil(valid_bits / 8)` bytes, MSB first |
 
-- **Size limit.** The original or restored file may contain up to 100 MiB (104,857,600 bytes). The archive limit includes an additional 2,069 bytes for the header.
+- **Size limit.** The original or restored file may contain up to 100 MiB (104,857,600 bytes). The reader allows up to 2,069 extra bytes for legacy headers.
 - **Empty input.** All counts are zero and the archive contains only the header.
 - **One distinct byte.** Each occurrence has the one-bit code `0`.
-- **Integrity.** Version 1 stores no checksum. Reordered bytes can have the same size and frequency table. Compare with the original when an exact match must be confirmed.
+- **Integrity.** Neither format stores a checksum. Reordered bytes can have the same size and frequency table. Compare with the original when an exact match must be confirmed.
 - **File metadata.** The archive omits filenames and permissions. The user chooses a new destination when restoring.

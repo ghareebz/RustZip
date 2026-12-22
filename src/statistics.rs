@@ -1,7 +1,7 @@
 //! Member 3: Compression statistics and formatting helpers.
 //!
 //! All metrics are computed using the complete `.rz` archive size
-//! (including the 2069-byte header). Durations measured by `file_manager`
+//! (including the archive header). Durations measured by `file_manager`
 //! include file I/O (reading input, algorithm execution, and writing output).
 
 use std::time::Duration;
@@ -63,7 +63,7 @@ impl CompressionStats {
     /// Computes `((original_size - compressed_size) / original_size) * 100.0`.
     ///
     /// Negative values indicate that the `.rz` archive is larger than the original file
-    /// (common for small files because of the 2069-byte header).
+    /// (common for small files because of the archive header).
     /// Returns `None` when `original_size == 0`.
     pub fn space_savings_percent(&self) -> Option<f64> {
         if self.original_size == 0 {
@@ -144,7 +144,7 @@ mod tests {
     #[test]
     fn empty_original_file_is_na() {
         let stats =
-            CompressionStats::new(OperationKind::Compress, 0, 2069, Duration::from_millis(1));
+            CompressionStats::new(OperationKind::Compress, 0, 23, Duration::from_millis(1));
         assert!(stats.compression_ratio().is_none());
         assert!(stats.space_savings_percent().is_none());
         assert_eq!(stats.format_ratio(), "N/A");
